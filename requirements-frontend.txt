@@ -1,0 +1,6 @@
+streamlit>=1.40.0
+streamlit-webrtc>=0.62.4
+requests
+pandas
+plotly
+av

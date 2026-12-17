@@ -1,0 +1,35 @@
+version: '3.8'
+
+services:
+  backend:
+    build:
+      context: .
+      target: backend
+    container_name: speaker_id_backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      DIARIZER_BACKEND: clustering
+      HF_TOKEN: ${HF_TOKEN:-hhf_VeNgAVqcucZDgUOlLuSyCehgyQkkcauajM}
+    volumes:
+      - ./:/app
+      - huggingface_cache:/root/.cache
+
+  frontend:
+    build:
+      context: .
+      target: frontend
+    container_name: speaker_id_frontend
+    restart: unless-stopped
+    ports:
+      - "8501:8501"
+    environment:
+      API_URL: http://backend:8000
+    depends_on:
+      - backend
+    volumes:
+      - ./:/app
+
+volumes:
+  huggingface_cache:
