@@ -26,6 +26,11 @@ from database.models import Call, Result
 from database.vector_store import get_vector_store
 from transcription import get_transcriber
 
+class _ShortSegmentMatch:
+    is_unknown = True
+    confidence = 0.0
+    overlap_detected = False
+
 
 class EnrollmentQualityError(ValueError):
     """Raised when one or more enrollment recordings fail the quality gate.
@@ -172,10 +177,9 @@ class SpeakerIdPipeline:
                 if clip.size == 0:
                     continue
                 # ----------------------------------------------------
-                # NEW: Skip ultra-short slices that distort embeddings
-                # ----------------------------------------------------
                 if seg_duration < 0.8:
-                    logger.info(f"Skipping short segment ({seg_duration:.2f}s) for identification")
+                    logger.info(f"Short segment ({seg_duration:.2f}s): saved with diarizer label, no identification")
+                    results.append((seg, _ShortSegmentMatch()))
                     continue
                 # ----------------------------------------------------
             
