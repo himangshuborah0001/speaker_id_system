@@ -1,16 +1,17 @@
 """
 Voice Activity Detection (Phase 3).
 
-Primary backend: Silero VAD (via torch.hub), which requires an internet
-connection the first time it's used to download model weights from a
-public GitHub repo (snakers4/silero-vad) -- no HuggingFace account, token,
-or license acceptance needed, unlike the pyannote diarizer.
+Primary backend: Silero VAD (via torch.hub). Loads from models/silero-vad/
+when present for fully offline use; otherwise downloads model weights from
+the public GitHub repo (snakers4/silero-vad) on first run -- no HuggingFace
+account, token, or license acceptance needed.
 Fallback backend: a dependency-free energy-based VAD so the pipeline still
 runs in offline/air-gapped environments or during early development.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -73,17 +74,28 @@ class EnergyVAD:
 
 
 class SileroVAD:
-    """Wrapper around Silero VAD. Requires `torch` and internet access on first load
-    (downloads from the public GitHub repo snakers4/silero-vad, cached afterward)."""
+    """Wrapper around Silero VAD. Loads locally from models/silero-vad/ when
+    available, otherwise downloads from snakers4/silero-vad via torch.hub."""
 
     def __init__(self, sr: int = 16000, threshold: float = 0.5):
         import torch  # local import so this backend is optional
 
         self.sr = sr
         self.threshold = threshold
-        self.model, utils = torch.hub.load(
-            repo_or_dir="snakers4/silero-vad", model="silero_vad", trust_repo=True
-        )
+        local_dir = Path(__file__).resolve().parent.parent / "models" / "silero-vad"
+
+        if (local_dir / "hubconf.py").is_file():
+            print(f"Loading Silero VAD from local folder: {local_dir}")
+            self.model, utils = torch.hub.load(
+                repo_or_dir=str(local_dir),
+                model="silero_vad",
+                source="local",
+                trust_repo=True,
+            )
+        else:
+            self.model, utils = torch.hub.load(
+                repo_or_dir="snakers4/silero-vad", model="silero_vad", trust_repo=True
+            )
         self.get_speech_timestamps = utils[0]
 
     def get_speech_segments(self, audio: np.ndarray) -> list[SpeechSegment]:
@@ -100,7 +112,7 @@ class SileroVAD:
 
 
 def get_vad(backend: str = "energy", **kwargs):
-    """Factory. backend='silero' requires torch + internet on first run."""
+    """Factory. backend='silero' loads from models/silero-vad/ if present."""
     if backend == "silero":
         try:
             vad = SileroVAD(**kwargs)
