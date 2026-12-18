@@ -1,0 +1,15 @@
+# Offline model weights (too large for GitHub)
+models/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+
+# Runtime files
+logs/
+audio/processed/
+speaker_id.db
+
+# Local test audio files
+*.wav
+*.mp3
