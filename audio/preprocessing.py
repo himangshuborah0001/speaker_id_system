@@ -11,9 +11,12 @@ need librosa: soundfile + scipy cover loading, resampling, and STFT/ISTFT.
 """
 from __future__ import annotations
 
-import subprocess
-from math import gcd
 import io
+import os
+import subprocess
+import tempfile
+from math import gcd
+from pathlib import Path
 
 import numpy as np
 import soundfile as sf
@@ -41,15 +44,15 @@ def ensure_wav(input_path: str, output_path: str) -> None:
     if result.returncode != 0:
         raise ValueError(f"Could not convert audio file (ffmpeg error): {result.stderr[-500:]}")
 
+
 TARGET_SAMPLE_RATE = 16000
 
 
 def load_audio(file_path_or_bytes, target_sr: int = TARGET_SAMPLE_RATE) -> tuple[np.ndarray, int]:
     """Load a WAV file from path or bytes, downmix to mono, and resample to target_sr."""
-    # soundfile can read directly from bytes or a string path
     if isinstance(file_path_or_bytes, bytes):
         file_path_or_bytes = io.BytesIO(file_path_or_bytes)
-        
+
     audio, sr = sf.read(file_path_or_bytes, dtype="float32", always_2d=True)
     audio = audio.mean(axis=1).astype(np.float32)  # downmix to mono
 
@@ -61,25 +64,26 @@ def load_audio(file_path_or_bytes, target_sr: int = TARGET_SAMPLE_RATE) -> tuple
     return audio, target_sr
 
 
-def apply_tactical_bandpass(audio: np.ndarray, sr: int, lowcut: float = 200.0, highcut: float = 3800.0, order: int = 4) -> np.ndarray:
+def apply_tactical_bandpass(
+    audio: np.ndarray,
+    sr: int,
+    lowcut: float = 200.0,
+    highcut: float = 3800.0,
+    order: int = 4,
+) -> np.ndarray:
     """
     Applies a zero-phase Butterworth bandpass filter.
-    Eliminates out-of-band noise (sirens, high-end hiss) that the radio channel 
+    Eliminates out-of-band noise (sirens, high-end hiss) that the radio channel
     never transmitted, isolating the core speech frequencies.
-
-    Range widened from an earlier 300-3400Hz default based on 3 real
-    narrowband military/radio recordings, whose real signal ranged from
-    156Hz to 3414Hz -- a tighter 300Hz low cutoff would have clipped real
-    content from the lowest of them.
     """
     if audio.size == 0:
         return audio
-        
+
     nyquist = 0.5 * sr
     low = lowcut / nyquist
     high = highcut / nyquist
-    
-    b, a = butter(order, [low, high], btype='band')
+
+    b, a = butter(order, [low, high], btype="band")
     filtered_audio = filtfilt(b, a, audio).astype(np.float32)
     return filtered_audio
 
@@ -91,31 +95,34 @@ def normalize_audio(audio: np.ndarray, target_peak: float = 0.95) -> np.ndarray:
     """
     if audio.size == 0:
         return audio
-        
-    # Use 99.9th percentile to find the "true" peak of the speech, ignoring transient clicks
+
     peak = np.percentile(np.abs(audio), 99.9)
-    
-    # Fallback to absolute max if the audio is completely uniform
     if peak == 0:
         peak = np.max(np.abs(audio))
-        
     if peak == 0:
         return audio
-        
-    # Normalize and strictly hard-clip anything that overshoots (the radio clicks)
+
     normalized = (audio / peak) * target_peak
     return np.clip(normalized, -target_peak, target_peak).astype(np.float32)
 
-def trim_silence(audio: np.ndarray, sr: int = TARGET_SAMPLE_RATE, top_db: int = 30,
-                  frame_ms: int = 20) -> np.ndarray:
-    """Remove leading/trailing silence via an RMS-energy threshold."""
+
+def trim_silence(
+    audio: np.ndarray,
+    sr: int = TARGET_SAMPLE_RATE,
+    top_db: int = 30,
+    frame_ms: int = 20,
+    return_offset: bool = False,
+):
+    """Remove leading/trailing silence via an RMS-energy threshold.
+    When return_offset=True, returns (trimmed_audio, start_offset_seconds).
+    """
     if audio.size == 0:
-        return audio
+        return (audio, 0.0) if return_offset else audio
 
     frame_len = max(1, int(sr * frame_ms / 1000))
     n_frames = len(audio) // frame_len
     if n_frames == 0:
-        return audio
+        return (audio, 0.0) if return_offset else audio
 
     frames = audio[: n_frames * frame_len].reshape(n_frames, frame_len)
     rms = np.sqrt(np.mean(frames ** 2, axis=1))
@@ -124,17 +131,26 @@ def trim_silence(audio: np.ndarray, sr: int = TARGET_SAMPLE_RATE, top_db: int = 
     is_loud = db > -top_db
 
     if not is_loud.any():
-        return audio[:0]  # effectively silent throughout
+        empty = audio[:0]
+        return (empty, 0.0) if return_offset else empty
 
     first = int(np.argmax(is_loud))
     last = n_frames - 1 - int(np.argmax(is_loud[::-1]))
     start = first * frame_len
     end = min((last + 1) * frame_len, len(audio))
-    return audio[start:end]
+    trimmed = audio[start:end]
+
+    if return_offset:
+        return trimmed, start / float(sr)
+    return trimmed
 
 
-def spectral_denoise(audio: np.ndarray, sr: int, noise_clip_seconds: float = 0.5,
-                      min_noise_gap_ratio: float = 0.5) -> np.ndarray:
+def spectral_denoise(
+    audio: np.ndarray,
+    sr: int,
+    noise_clip_seconds: float = 0.5,
+    min_noise_gap_ratio: float = 0.5,
+) -> np.ndarray:
     """Lightweight spectral-gating denoiser using the first `noise_clip_seconds`."""
     if audio.size == 0:
         return audio
@@ -147,7 +163,7 @@ def spectral_denoise(audio: np.ndarray, sr: int, noise_clip_seconds: float = 0.5
 
     noise_samples = min(int(noise_clip_seconds * sr), audio.shape[0])
     if noise_samples < nperseg:
-        return audio  # not enough signal to estimate a noise profile
+        return audio
 
     _, _, noise_stft = stft(audio[:noise_samples], fs=sr, nperseg=nperseg, noverlap=noverlap)
     noise_profile = np.mean(np.abs(noise_stft), axis=1, keepdims=True)
@@ -167,11 +183,8 @@ def spectral_denoise(audio: np.ndarray, sr: int, noise_clip_seconds: float = 0.5
 
 def detect_audio_mode(audio: np.ndarray, sr: int) -> str:
     """
-    Real detection for preprocess()'s mode="auto" -- estimates whether audio
-    is narrowband/radio-style based on where its energy is concentrated.
-    Threshold verified against 3 real narrowband military/radio recordings
-    (95%-cumulative-energy cutoffs of 1961Hz, 2742Hz, and 3414Hz -- all
-    correctly detected as radio-noisy under a 4000Hz threshold).
+    Estimates whether audio is narrowband/radio-style based on where
+    95% of its energy is concentrated.
     """
     from scipy.signal import welch
 
@@ -189,41 +202,55 @@ def detect_audio_mode(audio: np.ndarray, sr: int) -> str:
     return "radio-noisy" if high_cutoff < 4000 else "standard"
 
 
-def preprocess(file_path_or_bytes, mode: str = "auto", denoise: bool = True) -> tuple[np.ndarray, int]:
+def preprocess(
+    file_path_or_bytes,
+    mode: str = "auto",
+    denoise: bool = True,
+    return_info: bool = False,
+):
     """
     Master preprocessing pipeline with Dual-Mode support.
     mode options: "standard", "radio-noisy", "auto"
 
-    "auto" runs real detection (detect_audio_mode) rather than silently
-    behaving like "standard" -- previously any mode string other than
-    exactly "radio-noisy" fell through with no actual detection logic,
-    meaning the UI's default "Auto" selection was applying none of the
-    narrowband/clipping handling to real degraded audio.
+    Converts non-WAV file paths (like .mp3) using ffmpeg before loading.
+    When return_info=True, returns (audio, sr, resolved_mode, start_offset).
     """
-    audio, sr = load_audio(file_path_or_bytes, target_sr=TARGET_SAMPLE_RATE)
-    mode = mode.lower()
+    tmp_wav_path = None
+    try:
+        target_input = file_path_or_bytes
+        if isinstance(file_path_or_bytes, (str, Path)):
+            p = Path(file_path_or_bytes)
+            if p.suffix.lower() != ".wav":
+                fd, tmp_wav_path = tempfile.mkstemp(suffix=".wav")
+                os.close(fd)
+                ensure_wav(str(p), tmp_wav_path)
+                target_input = tmp_wav_path
 
+        audio, sr = load_audio(target_input, target_sr=TARGET_SAMPLE_RATE)
+    finally:
+        if tmp_wav_path and os.path.exists(tmp_wav_path):
+            os.remove(tmp_wav_path)
+
+    mode = mode.lower()
     if mode == "auto":
         mode = detect_audio_mode(audio, sr)
 
     if mode == "radio-noisy":
         # 1. Tactical Bandpass isolates speech and kills sirens/hiss.
         audio = apply_tactical_bandpass(audio, sr)
-        
-        # 2. DO NOT apply spectral_denoise to radio audio.
-        # Walkie-talkies start with loud clicks/squelch. Using the first 0.5s 
-        # as a noise profile will mathematically erase the speech. 
-            
-        # 3. Handle zero-phase filter overshoot and aggressive clipping
+        # 2. Do NOT apply spectral_denoise to radio audio (squelch clicks ruin the noise profile).
+        # 3. Handle zero-phase filter overshoot and aggressive clipping.
         audio = normalize_audio(audio, target_peak=0.99)
     else:
-        # Standard wideband processing for clean audio
         if denoise:
             audio = spectral_denoise(audio, sr)
         audio = normalize_audio(audio, target_peak=0.95)
 
-    # Trim leading/trailing empty space
-    audio = trim_silence(audio, sr)
+    # Trim leading/trailing empty space while keeping the start offset
+    audio, start_offset = trim_silence(audio, sr, return_offset=True)
+
+    if return_info:
+        return audio, sr, mode, start_offset
     return audio, sr
 
 

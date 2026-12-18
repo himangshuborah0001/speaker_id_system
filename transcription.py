@@ -4,11 +4,29 @@ Optimized for in-memory NumPy execution, dynamic language override,
 and anti-hallucination controls.
 """
 from __future__ import annotations
+
 import logging
+import re
+from pathlib import Path
+
 import numpy as np
 from faster_whisper import WhisperModel
 
 logger = logging.getLogger(__name__)
+
+
+def _collapse_repetitions(text: str) -> str:
+    """Collapse runaway 1-4 word loops repeated 4 or more times in a row."""
+    if not text:
+        return text
+    cleaned = re.sub(
+        r"\b((?:\w+[\s,.-]+){0,3}\w+)(?:[\s,.-]+\1){3,}\b",
+        r"\1",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
 
 class AudioTranscriber:
     """Faster-Whisper wrapper for transcribing audio segments."""
@@ -20,14 +38,28 @@ class AudioTranscriber:
         compute_type: str = "int8",
         default_language: str | None = None,
     ):
-        logger.info(
-            f"Loading Whisper model '{model_size}' on {device} (compute_type={compute_type})..."
-        )
-        self.model = WhisperModel(
-            model_size,
-            device=device,
-            compute_type=compute_type,
-        )
+        local_dir = Path("models") / f"whisper-{model_size}"
+        if local_dir.is_dir() and (local_dir / "model.bin").is_file():
+            logger.info(
+                f"Loading local Whisper model from '{local_dir}' on {device} "
+                f"(compute_type={compute_type}, offline)..."
+            )
+            self.model = WhisperModel(
+                str(local_dir),
+                device=device,
+                compute_type=compute_type,
+                local_files_only=True,
+            )
+        else:
+            logger.info(
+                f"Local folder '{local_dir}' not found; loading Whisper model "
+                f"'{model_size}' on {device} (compute_type={compute_type})..."
+            )
+            self.model = WhisperModel(
+                model_size,
+                device=device,
+                compute_type=compute_type,
+            )
         self.model_size = model_size
         self.device = device
         self.default_language = default_language
@@ -64,11 +96,15 @@ class AudioTranscriber:
                 vad_parameters=dict(min_silence_duration_ms=500, threshold=0.4),
                 language=target_lang,
                 condition_on_previous_text=False,
-                temperature=0.0,
+                temperature=(0.0, 0.2, 0.4),
+                compression_ratio_threshold=2.2,
+                repetition_penalty=1.2,
+                no_repeat_ngram_size=3,
             )
 
             segments_list = list(segments)
-            text = " ".join([seg.text for seg in segments_list]).strip() if segments_list else ""
+            raw_text = " ".join([seg.text for seg in segments_list]).strip() if segments_list else ""
+            text = _collapse_repetitions(raw_text)
             detected_lang = info.language if info else target_lang
 
             # Pass 2: Translate to English (if it isn't already English)
@@ -76,17 +112,25 @@ class AudioTranscriber:
             if text and detected_lang != "en":
                 trans_segments, _ = self.model.transcribe(
                     audio_chunk,
-                    task="translate",  # Whisper's translation mode
+                    task="translate",
                     beam_size=5,
                     vad_filter=True,
                     vad_parameters=dict(min_silence_duration_ms=500, threshold=0.4),
                     language=detected_lang,
                     condition_on_previous_text=False,
-                    temperature=0.0,
+                    temperature=(0.0, 0.2, 0.4),
+                    compression_ratio_threshold=2.2,
+                    repetition_penalty=1.2,
+                    no_repeat_ngram_size=3,
                 )
-                translation = " ".join([seg.text for seg in trans_segments]).strip()
+                raw_trans = " ".join([seg.text for seg in trans_segments]).strip()
+                translation = _collapse_repetitions(raw_trans)
 
-            mean_conf = float(np.mean([float(np.exp(s.avg_logprob)) for s in segments_list])) if segments_list else 0.0
+            mean_conf = (
+                float(np.mean([float(np.exp(s.avg_logprob)) for s in segments_list]))
+                if segments_list
+                else 0.0
+            )
 
             return {
                 "text": text,
@@ -98,9 +142,17 @@ class AudioTranscriber:
 
         except Exception as e:
             logger.error(f"Transcription failed: {type(e).__name__}: {e}")
-            return {"text": "[Transcription Error]", "translation": "", "confidence": 0.0, "language": None, "segments": 0, "error": str(e)}
+            return {
+                "text": "[Transcription Error]",
+                "translation": "",
+                "confidence": 0.0,
+                "language": None,
+                "segments": 0,
+                "error": str(e),
+            }
 
     transcribe_segment = transcribe_clip
+
 
 def get_transcriber(
     model_size: str = "small",

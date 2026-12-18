@@ -6,7 +6,9 @@ Phase 10 concern (see workers/worker.py for the scaling seam).
 """
 from __future__ import annotations
 
+import os
 import shutil
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -16,7 +18,7 @@ import soundfile as sf
 
 from logging_config import logger
 from config import Config
-from audio.preprocessing import preprocess
+from audio.preprocessing import preprocess, ensure_wav
 from vad.vad import get_vad
 from diarization.diarization import get_diarizer
 from embedding.embedding import get_embedder
@@ -25,6 +27,7 @@ from database.db import get_session, init_db
 from database.models import Call, Result
 from database.vector_store import get_vector_store
 from transcription import get_transcriber
+
 
 class _ShortSegmentMatch:
     is_unknown = True
@@ -44,14 +47,14 @@ class EnrollmentQualityError(ValueError):
 
 class SpeakerIdPipeline:
     def __init__(
-    self,
-    vad_backend=Config.VAD_BACKEND,
-    diarizer_backend=Config.DIARIZER_BACKEND,
-    embedder_backend=Config.EMBEDDER_BACKEND,
-    vector_store_backend=Config.VECTOR_STORE_BACKEND,
-    similarity_threshold=Config.SIMILARITY_THRESHOLD,
-    model_version=Config.MODEL_VERSION,
-):
+        self,
+        vad_backend=Config.VAD_BACKEND,
+        diarizer_backend=Config.DIARIZER_BACKEND,
+        embedder_backend=Config.EMBEDDER_BACKEND,
+        vector_store_backend=Config.VECTOR_STORE_BACKEND,
+        similarity_threshold=Config.SIMILARITY_THRESHOLD,
+        model_version=Config.MODEL_VERSION,
+    ):
         init_db()
         self.embedder = get_embedder(embedder_backend)
         print("Embedder object:", type(self.embedder))
@@ -65,8 +68,8 @@ class SpeakerIdPipeline:
         )
         self.decision_engine = DecisionEngine(similarity_threshold=similarity_threshold)
         self.vector_store = get_vector_store(
-               vector_store_backend,
-               dim=self.embedder.dim
+            vector_store_backend,
+            dim=self.embedder.dim
         )
         self.transcriber = get_transcriber("small")
         self.model_version = model_version
@@ -99,10 +102,9 @@ class SpeakerIdPipeline:
         trimmed = trim_silence(audio, sr)
         if trimmed.size < sr * 0.3:
             return {"speaker_id": None, "confidence": 0.0, "status": "too_short"}
-        
-        
+
         #sf.write("debug_live.wav", trimmed, sr)
-        
+
         query_emb = self.embedder.embed(trimmed, sr)
         enrolled = self.vector_store.get_all()
         match = self.decision_engine.identify(query_emb, enrolled, overlap_detected=False)
@@ -118,7 +120,13 @@ class SpeakerIdPipeline:
             "status": "unknown" if match.is_unknown else "identified",
         }
 
-    def process_file(self, audio_path: str, filename: str | None = None, audio_mode: str = "auto", transcription_language: str | None = None) -> str:
+    def process_file(
+        self,
+        audio_path: str,
+        filename: str | None = None,
+        audio_mode: str = "auto",
+        transcription_language: str | None = None,
+    ) -> str:
         """Runs the full pipeline on one audio file and persists results.
         Returns the call_id for lookup via GET /results/{call_id}."""
         start_time = time.time()
@@ -131,49 +139,65 @@ class SpeakerIdPipeline:
             session.flush()
             call_id = call.id
 
-        # Persist the audio permanently, keyed by call_id, so it can be
-        # played back later (e.g. from search results) instead of only
-        # working while the file is still in the current browser session's
-        # memory. audio_path here is always already a WAV -- MP3 uploads
-        # are converted to WAV in api/main.py before process_file is
-        # called at all.
-        processed_folder = Path("audio") / "processed"
-        processed_folder.mkdir(parents=True, exist_ok=True)
-        saved_audio_path = str(processed_folder / f"{call_id}.wav")
-        try:
-            shutil.copy(audio_path, saved_audio_path)
-            with get_session() as session:
-                call_row = session.get(Call, call_id)
-                call_row.audio_path = saved_audio_path
-        except OSError:
-            # Playback is a nice-to-have, not core functionality -- if
-            # saving the audio copy fails for some reason (disk full,
-            # permissions), log it but don't fail the whole processing
-            # request over it.
-            logger.exception(f"Could not save processed audio copy for call {call_id}")
+        tmp_wav_path = None
+        working_audio_path = audio_path
 
         try:
-            audio, sr = preprocess(audio_path, mode=audio_mode)
-            total_duration = len(audio) / sr
+            # Convert non-WAV files (such as MP3) if process_file is called directly
+            if Path(audio_path).suffix.lower() != ".wav":
+                fd, tmp_wav_path = tempfile.mkstemp(suffix=".wav")
+                os.close(fd)
+                ensure_wav(audio_path, tmp_wav_path)
+                working_audio_path = tmp_wav_path
+
+            # Persist the audio permanently, keyed by call_id, so it can be
+            # played back later (e.g. from search results) instead of only
+            # working while the file is still in the current browser session's
+            # memory.
+            processed_folder = Path("audio") / "processed"
+            processed_folder.mkdir(parents=True, exist_ok=True)
+            saved_audio_path = str(processed_folder / f"{call_id}.wav")
+            try:
+                shutil.copy(working_audio_path, saved_audio_path)
+                with get_session() as session:
+                    call_row = session.get(Call, call_id)
+                    call_row.audio_path = saved_audio_path
+            except OSError:
+                # Playback is a nice-to-have, not core functionality -- if
+                # saving the audio copy fails for some reason (disk full,
+                # permissions), log it but don't fail the whole processing
+                # request over it.
+                logger.exception(f"Could not save processed audio copy for call {call_id}")
+
+            audio, sr, resolved_mode, start_offset = preprocess(
+                working_audio_path, mode=audio_mode, return_info=True
+            )
+            logger.info(
+                f"Preprocess: requested_mode={audio_mode}, "
+                f"resolved_mode={resolved_mode}, start_offset={start_offset:.3f}s"
+            )
+            total_duration = (len(audio) / sr) + start_offset
 
             speech_segments = self.vad.get_speech_segments(audio)
             logger.info(f"Speech Segments : {len(speech_segments)}")
-            diarized_segments = self.diarizer.diarize(audio, speech_segments, audio_mode=audio_mode)
+            diarized_segments = self.diarizer.diarize(
+                audio, speech_segments, audio_mode=resolved_mode
+            )
             logger.info(f"Diarized Segments : {len(diarized_segments)}")
-            
+
             enrolled = self.vector_store.get_all()
             results = []
             for seg in diarized_segments:
 
                 seg_duration = seg.end - seg.start
-            
+
                 logger.info(
                     f"Segment: {seg.start:.2f}s -> {seg.end:.2f}s "
                     f"(Duration = {seg_duration:.2f}s)"
                 )
-            
+
                 clip = audio[int(seg.start * sr):int(seg.end * sr)]
-            
+
                 if clip.size == 0:
                     continue
                 # ----------------------------------------------------
@@ -182,30 +206,30 @@ class SpeakerIdPipeline:
                     results.append((seg, _ShortSegmentMatch()))
                     continue
                 # ----------------------------------------------------
-            
+
                 query_emb = self.embedder.embed(clip, sr)
-            
+
                 #print("\n========== QUERY ==========")
                 #print("Embedding shape:", query_emb.shape)
                 #print("Embedding dtype:", query_emb.dtype)
                 #print("Embedding norm:", np.linalg.norm(query_emb))
                 #print("===========================\n")
-            
+
                 match = self.decision_engine.identify(
                     query_emb,
                     enrolled,
                     seg.overlap_detected
                 )
-            
+
                 results.append((seg, match))
             with get_session() as session:
                 for seg, match in results:
                     final_label = seg.speaker_label if getattr(match, "is_unknown", True) else match.speaker_id
-                    
+
                     transcript_text = ""
                     translation_text = ""
                     transcript_conf = 0.0
-                    
+
                     if final_label != "NOISE":
                         clip = audio[int(seg.start * sr):int(seg.end * sr)]
                         trans_res = self.transcriber.transcribe_clip(clip, language=transcription_language)
@@ -217,8 +241,8 @@ class SpeakerIdPipeline:
                         call_id=call_id,
                         speaker_label=final_label,
                         confidence=match.confidence,
-                        start_time=seg.start,
-                        end_time=seg.end,
+                        start_time=seg.start + start_offset,
+                        end_time=seg.end + start_offset,
                         overlap_detected=match.overlap_detected,
                         model_version=self.model_version,
                         transcript=transcript_text,
@@ -236,11 +260,14 @@ class SpeakerIdPipeline:
                 call_row = session.get(Call, call_id)
                 call_row.status = "failed"
             raise
+        finally:
+            if tmp_wav_path and os.path.exists(tmp_wav_path):
+                os.remove(tmp_wav_path)
 
         return call_id
 
     def enroll_speaker(self, name: str, audio_paths: list[str],
-                        quality_check: bool = True) -> str:
+                       quality_check: bool = True) -> str:
         """Builds a speaker profile from one or more high-quality recordings
         (design doc: 'Enrollment Quality Gate' + 'Enrollment Calibration')."""
         from audio.preprocessing import load_audio, spectral_denoise, normalize_audio, trim_silence
@@ -255,17 +282,17 @@ class SpeakerIdPipeline:
         any_failed = False
 
         with get_session() as session:
-              existing = (
-                  session.query(Speaker)
-                  .filter(func.lower(Speaker.name) == name.lower())
-                 .first()
-              )
+            existing = (
+                session.query(Speaker)
+                .filter(func.lower(Speaker.name) == name.lower())
+                .first()
+            )
 
-              if existing:
-                  raise ValueError(
-                      f"A speaker named '{name}' already exists. "
-                      f"Use 'Add Samples' instead of creating a new speaker."
-                  )
+            if existing:
+                raise ValueError(
+                    f"A speaker named '{name}' already exists. "
+                    f"Use 'Add Samples' instead of creating a new speaker."
+                )
 
         for path in audio_paths:
             # Quality is checked on denoised/normalized-but-NOT-trimmed audio,
@@ -309,28 +336,28 @@ class SpeakerIdPipeline:
             embeddings.append(self.embedder.embed(audio, sr))
 
         profile_embedding = average_embeddings(embeddings)
-        
+
         # ---------------------------------------------------------
         # Duplicate voice detection
         # ---------------------------------------------------------
         existing_id, similarity = self.vector_store.search(profile_embedding)
-        
+
         DUPLICATE_THRESHOLD = 0.92
-        
+
         if existing_id is not None and similarity >= DUPLICATE_THRESHOLD:
             with get_session() as session:
-                 existing_speaker = session.get(Speaker, existing_id)
-             
-                 existing_name = (
-                     existing_speaker.name
-                     if existing_speaker is not None
-                     else existing_id
-                 )
-        
+                existing_speaker = session.get(Speaker, existing_id)
+
+                existing_name = (
+                    existing_speaker.name
+                    if existing_speaker is not None
+                    else existing_id
+                )
+
             raise ValueError(
                 f"DUPLICATE_SPEAKER::{existing_id}::{existing_name}::{similarity:.3f}"
             )
-        
+
         print("\n========== ENROLLMENT ==========")
         print("Embedding shape:", profile_embedding.shape)
         print("Embedding dtype:", profile_embedding.dtype)
@@ -345,14 +372,14 @@ class SpeakerIdPipeline:
         logger.info(
             f"Enrolled speaker '{name}' ({speaker_id}) from {len(audio_paths)} recording(s)"
         )
-        
+
         return {
             "speaker_id": speaker_id,
             "quality_reports": quality_reports,
         }
 
     def add_speaker_samples(self, speaker_id: str, audio_paths: list[str],
-                             quality_check: bool = True) -> dict:
+                            quality_check: bool = True) -> dict:
         """
         Strengthens an EXISTING speaker's profile with additional recordings,
         instead of creating a new speaker. Combines the new recordings with

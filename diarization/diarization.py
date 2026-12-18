@@ -18,10 +18,10 @@ class DiarizedSegment:
 class ClusteringDiarizer:
     """
     Advanced Offline Diarizer:
-    1. Extracts embeddings and applies Mean Subtraction.
-    2. Builds an Adaptive Sparsified Affinity Graph to sever radio noise connections.
-    3. Isolates pure static (zero-degree nodes) to prevent math crashes.
-    4. Computes the Normalized Symmetric Laplacian to locate the maximum eigengap.
+1. Extracts embeddings and applies Mean Subtraction.
+2. Builds an Adaptive Sparsified Affinity Graph to sever radio noise connections.
+3. Isolates pure static (zero-degree nodes) to prevent math crashes.
+4. Computes the Normalized Symmetric Laplacian to locate the maximum eigengap.
     """
     def __init__(
         self,
@@ -79,13 +79,9 @@ class ClusteringDiarizer:
             row_means = np.mean(affinity, axis=1, keepdims=True)
             row_stds = np.std(affinity, axis=1, keepdims=True)
             
-            if audio_mode == "radio-noisy":
-                # The Digital Machete: Aggressively shatter radio glue for tactical audio
-                adaptive_threshold = row_means + (1.5 * row_stds)
-            else:
-                # Clean Audio: Gentle thresholding to preserve single-speaker natural variations.
-                # Cuts below the mean to sever true anomalies, keeping the main speaker intact.
-                adaptive_threshold = row_means - (0.5 * row_stds)
+            # Use the gentle threshold for both clean and noisy audio.
+            # The older +1.5*std "radio-noisy" cutoff split real speakers into 8 groups.
+            adaptive_threshold = row_means - (0.5 * row_stds)
             
             affinity[affinity < adaptive_threshold] = 0.0
             affinity = np.maximum(affinity, affinity.T)  # Force symmetry
@@ -169,6 +165,37 @@ class ClusteringDiarizer:
                 )
             else:
                 merged.append(seg)
+
+        # Pad segment boundaries by 0.2s without extending into neighboring turns
+        PAD = 0.2
+        total_duration = len(audio) / self.sr
+        merged.sort(key=lambda s: s.start)
+        orig = [(s.start, s.end) for s in merged]
+
+        for i, seg in enumerate(merged):
+            start, end = orig[i]
+            new_start = max(0.0, start - PAD)
+            new_end = min(total_duration, end + PAD)
+
+            if i > 0:
+                prev_end = orig[i - 1][1]
+                if prev_end <= start:
+                    mid = (prev_end + start) / 2.0
+                    new_start = max(new_start, mid)
+                else:
+                    # Already overlapping from sliding windows: keep original start
+                    new_start = start
+
+            if i < len(merged) - 1:
+                next_start = orig[i + 1][0]
+                if next_start >= end:
+                    mid = (end + next_start) / 2.0
+                    new_end = min(new_end, mid)
+                else:
+                    # Already overlapping from sliding windows: keep original end
+                    new_end = end
+
+            seg.start, seg.end = new_start, new_end
 
         return merged
 
