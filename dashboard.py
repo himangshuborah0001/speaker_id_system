@@ -17,6 +17,7 @@ import streamlit as st
 from streamlit_webrtc import webrtc_streamer, WebRtcMode, AudioProcessorBase
 import logging
 
+
 def get_sliced_audio(audio_bytes, start_s, end_s):
     """Universal audio slicer supporting MP3, Float-WAV, and PCM audio."""
     if not audio_bytes:
@@ -82,10 +83,11 @@ def get_sliced_audio(audio_bytes, start_s, end_s):
     except Exception:
         return None
 
+
 # Suppress streamlit-webrtc frame drop logger warnings
 logging.getLogger("streamlit_webrtc").setLevel(logging.ERROR)
 
-# Environment-driven API URL with fallback for local testing
+# Environment-driven API URL with fallback for Docker Compose
 API_URL = os.getenv("API_URL", "http://backend:8000")
 
 st.set_page_config(
@@ -114,11 +116,46 @@ except requests.exceptions.RequestException:
 
 st.sidebar.markdown("---")
 st.sidebar.write("**Pipeline Info**")
-st.sidebar.info(f"Target URL: `{API_URL}`\n\nModel: ECAPA-TDNN\n\nVector Store: FAISS\n\nAPI: FastAPI")
+st.sidebar.info(
+    f"Target URL: `{API_URL}`\n\n"
+    "VAD: Silero VAD\n\n"
+    "Model: ECAPA-TDNN\n\n"
+    "Vector Store: FAISS\n\n"
+    "Transcription: Faster-Whisper\n\n"
+    "API: FastAPI"
+)
 
 if not backend_online:
     st.error(f"❌ Cannot connect to FastAPI backend at `{API_URL}`. Please verify the backend container is running.")
     st.stop()
+
+
+# ---------------------------------------------------------
+# Helper: Map enrolled speaker UUID -> readable name
+# ---------------------------------------------------------
+def fetch_speaker_name_map() -> dict:
+    """Fetch {speaker_id: speaker_name} from /speakers for clearer display."""
+    try:
+        res = requests.get(f"{API_URL}/speakers", timeout=2)
+        if res.status_code == 200:
+            data = res.json()
+            if isinstance(data, list):
+                return {
+                    str(s["id"]): str(s["name"])
+                    for s in data
+                    if s.get("id") and s.get("name")
+                }
+    except Exception:
+        pass
+    return {}
+
+
+def format_speaker_display(raw_label: str, speaker_name_map: dict) -> str:
+    """Show 'Name (short_id…)' for enrolled UUIDs; leave other labels unchanged."""
+    name = speaker_name_map.get(raw_label)
+    if name:
+        return f"{name} ({raw_label[:8]}…)"
+    return raw_label
 
 
 # ---------------------------------------------------------
@@ -134,15 +171,20 @@ def render_confidence_badge(conf_pct: float):
 
 
 # ---------------------------------------------------------
-# Helper: Waveform plot
+# Helper: Waveform plot (WAV fast path + PyAV fallback for MP3/Float-WAV)
 # ---------------------------------------------------------
 def plot_waveform(file_bytes: bytes):
+    audio_data = None
+    time_axis = None
+
     try:
         with wave.open(io.BytesIO(file_bytes), 'rb') as wav_file:
             n_channels = wav_file.getnchannels()
             sample_width = wav_file.getsampwidth()
             framerate = wav_file.getframerate()
             n_frames = wav_file.getnframes()
+            if sample_width not in (2, 4):
+                raise ValueError("Unsupported PCM width; use PyAV fallback")
             frames = wav_file.readframes(n_frames)
 
         dtype = np.int16 if sample_width == 2 else np.int32
@@ -152,36 +194,61 @@ def plot_waveform(file_bytes: bytes):
             audio_data = audio_data[::n_channels]  # downmix to mono visually
 
         time_axis = np.linspace(0, len(audio_data) / framerate, num=len(audio_data))
-
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(
-            x=time_axis[::100],
-            y=audio_data[::100],
-            mode='lines',
-            name='Audio Waveform',
-            line=dict(color='#888888', width=1),
-            hoverinfo='skip'
-        ))
-        fig.update_layout(
-            title="🔊 Audio Signal Waveform",
-            xaxis_title="Time (seconds)",
-            yaxis_title="Amplitude",
-            height=250,
-            margin=dict(l=20, r=20, t=40, b=20),
-            showlegend=False
-        )
-        return fig
     except Exception:
+        try:
+            container = av.open(io.BytesIO(file_bytes))
+            stream = container.streams.audio[0]
+            resampler = av.AudioResampler(format='s16', layout='mono', rate=16000)
+
+            chunks = []
+            for frame in container.decode(stream):
+                for rf in resampler.resample(frame):
+                    chunks.append(rf.to_ndarray().flatten())
+
+            if not chunks:
+                return None
+
+            audio_data = np.concatenate(chunks)
+            time_axis = np.linspace(0, len(audio_data) / 16000, num=len(audio_data))
+        except Exception:
+            return None
+
+    if audio_data is None or len(audio_data) == 0:
         return None
+
+    step = max(100, len(audio_data) // 10000)
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=time_axis[::step],
+        y=audio_data[::step],
+        mode='lines',
+        name='Audio Waveform',
+        line=dict(color='#888888', width=1),
+        hoverinfo='skip'
+    ))
+    fig.update_layout(
+        title="🔊 Audio Signal Waveform",
+        xaxis_title="Time (seconds)",
+        yaxis_title="Amplitude",
+        height=250,
+        margin=dict(l=20, r=20, t=40, b=20),
+        showlegend=False
+    )
+    return fig
 
 
 # ---------------------------------------------------------
 # Helper: Plotly diarization timeline (Gantt-style)
 # ---------------------------------------------------------
-def plot_timeline(segments: list):
+def plot_timeline(segments: list, speaker_name_map: dict | None = None):
     if not segments:
         return None
+    name_map = speaker_name_map or {}
     df_segments = pd.DataFrame(segments)
+    df_segments["Display_Label"] = df_segments["speaker_label"].apply(
+        lambda lbl: format_speaker_display(str(lbl), name_map)
+    )
     df_segments["Start_Sec"] = df_segments["start_time"]
     df_segments["End_Sec"] = df_segments["end_time"]
     df_segments["Duration_Sec"] = df_segments["end_time"] - df_segments["start_time"]
@@ -190,13 +257,19 @@ def plot_timeline(segments: list):
     fig = px.bar(
         df_segments,
         x="Duration_Sec",
-        y="speaker_label",
+        y="Display_Label",
         base="Start_Sec",
-        color="speaker_label",
+        color="Display_Label",
         orientation="h",
-        hover_data={"Start_Sec": ":.2f", "End_Sec": ":.2f", "Confidence (%)": ":.1f"},
+        hover_data={
+            "Start_Sec": ":.2f",
+            "End_Sec": ":.2f",
+            "Confidence (%)": ":.1f",
+            "speaker_label": True,
+        },
         labels={
-            "speaker_label": "Speaker Identity",
+            "Display_Label": "Speaker Identity",
+            "speaker_label": "Raw Label",
             "Duration_Sec": "Segment Duration (s)",
             "Start_Sec": "Start Time (s)"
         },
@@ -207,8 +280,8 @@ def plot_timeline(segments: list):
     fig.update_layout(height=280, margin=dict(l=20, r=20, t=40, b=20))
     return fig
 
-# FIX APPLIED: Instead of relying on Streamlit's native start_time/end_time which breaks loops,
-# we use the custom memory slicer to cut the audio file physically before sending to the browser.
+
+# Custom memory slicer cuts audio physically before sending to the browser
 def render_segment_audio(file_bytes: bytes, start: float, end: float):
     sliced_audio = get_sliced_audio(file_bytes, start, end)
     if sliced_audio:
@@ -234,20 +307,31 @@ tab_process, tab_live, tab_search, tab_manage, tab_logs = st.tabs([
 with tab_process:
     st.header("Analyze Audio File")
 
+    st.info(
+        "**Known limitations:** Voice separation was tested on synthetic clips with "
+        "measured error—real military radio speaker counts have not yet been validated. "
+        "Short transcripts on noisy audio can be unreliable, and overlapping speech "
+        "(two people talking at the same time) is not separated."
+    )
+
     process_input_mode = st.radio(
         "Audio source",
         ["Upload a file", "Record via microphone"],
         key="process_input_mode",
         horizontal=True,
     )
-    
+
     col_mode, col_lang = st.columns(2)
     with col_mode:
         selected_mode = st.selectbox(
             "Acoustic Processing Profile",
             options=["Auto", "Standard", "Radio-Noisy"],
             index=0,
-            help="Standard is for clean phone recordings. Radio-Noisy applies strict filtering for tactical audio."
+            help=(
+                "Auto picks Standard or Radio-Noisy using a 4000 Hz energy cutoff. "
+                "Standard uses spectral denoising; Radio-Noisy applies a 200-3800 Hz "
+                "bandpass filter for narrowband radio audio (no spectral denoising)."
+            )
         )
     with col_lang:
         language_options = {
@@ -289,22 +373,23 @@ with tab_process:
 
     if st.button("🚀 Process Audio", type="primary"):
         if active_input is None:
-            st.warning("Please upload or record a WAV clip first.")
+            st.warning("Please upload or record a WAV or MP3 clip first.")
         else:
             file_bytes = active_input.getvalue()
             if process_input_mode == "Upload a file":
                 source_name = active_input.name
             else:
                 source_name = f"live_{uuid.uuid4().hex}.wav"
+            upload_mime = "audio/mpeg" if source_name.lower().endswith(".mp3") else "audio/wav"
             with st.spinner("Processing audio with ECAPA-TDNN & Diarizer..."):
                 try:
                     response = requests.post(
                         f"{API_URL}/process",
                         data={
                             "audio_mode": selected_mode.lower(),
-                            "transcription_language": selected_lang_code # <-- ADDED THIS LINE
+                            "transcription_language": selected_lang_code
                         },
-                        files={"file": (source_name, file_bytes, "audio/wav")},
+                        files={"file": (source_name, file_bytes, upload_mime)},
                         timeout=1800,
                     )
                     if response.status_code == 200:
@@ -336,6 +421,7 @@ with tab_process:
                     try:
                         result = result_response.json()
                         segments = result.get("results", [])
+                        speaker_name_map = fetch_speaker_name_map()
                         have_audio = (
                             target_call_id == st.session_state.get("active_call_id")
                             and "active_file_bytes" in st.session_state
@@ -350,40 +436,64 @@ with tab_process:
                         c3.metric("Segments Found", len(segments))
 
                         summary = result.get("summary")
-                        if summary:
+                        if summary or segments:
                             # ---------------------------------------------------------
                             # Dynamic Speaker Summary & Dual-Action Labeling
                             # ---------------------------------------------------------
                             st.divider()
                             st.subheader("🧑‍🤝‍🧑 Speaker Summary & Target Intelligence")
-    
-                            # Calculate unique speakers dynamically directly from the diarized segments
-                            unique_speakers = list(set(seg.get("speaker_label", "Unknown") for seg in segments))
+
+                            # Calculate unique output labels dynamically from saved segments
+                            unique_speakers = sorted(set(seg.get("speaker_label", "Unknown") for seg in segments))
                             known_speakers = [s for s in unique_speakers if "unknown" not in s.lower()]
                             unknown_speakers = [s for s in unique_speakers if "unknown" in s.lower()]
-    
+
                             sc1, sc2, sc3 = st.columns(3)
-                            sc1.metric("Total Speakers Detected", len(unique_speakers))
+                            sc1.metric(
+                                "Total Speakers Detected",
+                                len(unique_speakers),
+                                help=(
+                                    "Counts distinct output labels in this result. If a short or "
+                                    "borderline turn from an enrolled speaker scores below the "
+                                    "match threshold, it keeps its Unknown_X cluster label, which "
+                                    "can make this count higher than the actual number of voices."
+                                )
+                            )
                             sc2.metric("Known Matches", len(known_speakers))
                             sc3.metric("Unknown Speakers", len(unknown_speakers))
-    
+
+                            short_unmatched = [
+                                s for s in segments
+                                if "unknown" in s.get("speaker_label", "").lower()
+                                and (s.get("end_time", 0) - s.get("start_time", 0)) < 2.5
+                            ]
+                            if short_unmatched:
+                                st.caption(
+                                    f"ℹ️ {len(short_unmatched)} short unmatched segment(s) under 2.5 s "
+                                    "kept their cluster label (this can include short turns from "
+                                    "unenrolled speakers as well as borderline turns from known speakers). "
+                                    "An extra label can come from a short turn that did not match an "
+                                    "enrolled speaker; the diarizer still separated the voices."
+                                )
+
                             for spk in unique_speakers:
                                 spk_segments = [seg for seg in segments if seg.get("speaker_label") == spk]
                                 total_time = sum(seg.get("end_time", 0) - seg.get("start_time", 0) for seg in spk_segments)
                                 is_unk = "unknown" in spk.lower()
-    
+                                display_label = format_speaker_display(spk, speaker_name_map)
+
                                 icon = "🟡" if is_unk else "🟢"
-                                label_display = spk if not is_unk else f"Unknown Target ({spk})"
-                                
+                                label_display = display_label if not is_unk else f"Unknown Target ({spk})"
+
                                 with st.expander(f"{icon} {label_display} — {len(spk_segments)} segment(s), {total_time:.1f}s total"):
-                                    
+
                                     # DUAL-ACTION OPERATOR LABELING UI
                                     if is_unk:
                                         st.markdown("**Target Identity Management**")
                                         new_name = st.text_input("Assign Target Name", key=f"name_{spk}", placeholder="e.g., Commander Alpha")
-                                        
+
                                         col_btn1, col_btn2 = st.columns(2)
-                                        
+
                                         with col_btn1:
                                             if st.button("📝 Rename in Call Only", key=f"btn_local_{spk}", use_container_width=True, help="Updates the transcript locally. Does not save to the FAISS DB."):
                                                 if not new_name:
@@ -396,49 +506,52 @@ with tab_process:
                                                             st.rerun()
                                                         else:
                                                             st.error(f"Failed to rename: {res.text}")
-                                        
+
                                         with col_btn2:
-                                         if st.button("🎯 Extract & Enroll Target", type="primary", key=f"btn_enroll_{spk}", use_container_width=True, help="Averages clean audio segments and permanently enrolls the voiceprint into the FAISS vector database."):
-                                             if not new_name:
-                                                 st.warning("Enter a name first.")
-                                             elif not have_audio:
-                                                 st.error("Audio file is no longer in memory. Please re-upload the file to extract a permanent voiceprint.")
-                                             else:
-                                                 with st.spinner(f"Extracting voiceprint for {new_name}..."):
-                                                     # FIX: Send the audio file bytes as multipart/form-data
-                                                     payload_data = {"old_label": spk, "new_label": new_name}
-                                                     payload_files = {"file": ("audio.wav", file_bytes, "audio/wav")}
-                                                     
-                                                     res = requests.post(f"{API_URL}/results/{target_call_id}/enroll-unknown", data=payload_data, files=payload_files)
-                                                     
-                                                     if res.status_code == 200:
-                                                         st.success(f"Target Enrolled! Used {res.json().get('samples_used')} clean samples.")
-                                                         st.rerun()
-                                                     else:
-                                                         st.error(f"Enrollment failed: {res.text}")
-    
+                                            if st.button("🎯 Extract & Enroll Target", type="primary", key=f"btn_enroll_{spk}", use_container_width=True, help="Averages clean audio segments and permanently enrolls the voiceprint into the FAISS vector database."):
+                                                if not new_name:
+                                                    st.warning("Enter a name first.")
+                                                elif not have_audio:
+                                                    st.error("Audio file is no longer in memory. Please re-upload the file to extract a permanent voiceprint.")
+                                                else:
+                                                    with st.spinner(f"Extracting voiceprint for {new_name}..."):
+                                                        payload_data = {"old_label": spk, "new_label": new_name}
+                                                        payload_files = {"file": ("audio.wav", file_bytes, "audio/wav")}
+
+                                                        res = requests.post(f"{API_URL}/results/{target_call_id}/enroll-unknown", data=payload_data, files=payload_files)
+
+                                                        if res.status_code == 200:
+                                                            st.success(f"Target Enrolled! Used {res.json().get('samples_used')} clean samples.")
+                                                            st.rerun()
+                                                        else:
+                                                            st.error(f"Enrollment failed: {res.text}")
+
                                         st.divider()
-    
+
                                     # Show Timestamps
                                     st.markdown("**Segment Breakdown:**")
                                     for seg in spk_segments:
+                                        seg_dur = seg["end_time"] - seg["start_time"]
+                                        conf_val = seg["confidence"] * 100
+                                        if conf_val == 0.0 and seg_dur < 0.8:
+                                            conf_text = "0.0% — too short (<0.8s), match skipped"
+                                        else:
+                                            conf_text = f"{conf_val:.1f}% confidence"
                                         st.write(
                                             f"⏱ `{seg['start_time']:.2f}s` → `{seg['end_time']:.2f}s`  "
-                                            f"({seg['confidence'] * 100:.1f}% confidence)"
+                                            f"({conf_text})"
                                         )
-
-                        have_audio = (
-                            target_call_id == st.session_state.get("active_call_id")
-                            and "active_file_bytes" in st.session_state
-                        )
-                        file_bytes = st.session_state.get("active_file_bytes")
 
                         if segments:
                             st.divider()
                             st.subheader("⏱ Speaker Diarization Timeline")
-                            fig_timeline = plot_timeline(segments)
+                            fig_timeline = plot_timeline(segments, speaker_name_map)
                             if fig_timeline:
                                 st.plotly_chart(fig_timeline, width='stretch')
+                            st.caption(
+                                "Note: Simultaneous (overlapping) speech is not separated into "
+                                "separate voices or transcripts in this version."
+                            )
 
                             if have_audio:
                                 fig_waveform = plot_waveform(file_bytes)
@@ -455,6 +568,7 @@ with tab_process:
                             st.subheader("🎧 Segment Breakdown & Audio Playback")
                             for idx, seg in enumerate(segments):
                                 spk = seg.get("speaker_label", "Unknown")
+                                display_label = format_speaker_display(spk, speaker_name_map)
                                 start = seg.get("start_time", 0.0)
                                 end = seg.get("end_time", 0.0)
                                 conf = seg.get("confidence", 0.0) * 100
@@ -468,18 +582,18 @@ with tab_process:
 
                                     with col_info:
                                         if spk == "NOISE":
-                                            st.warning(f"**Segment {idx+1}: {spk}**")
+                                            st.warning(f"**Segment {idx+1}: {display_label}**")
                                         elif "unknown" in spk.lower():
-                                            st.error(f"**Segment {idx+1}: {spk}**")
+                                            st.error(f"**Segment {idx+1}: {display_label}**")
                                         else:
-                                            st.success(f"**Segment {idx+1}: {spk}**")
-                                            
+                                            st.success(f"**Segment {idx+1}: {display_label}**")
+
                                         overlap_str = " ⚠️ [Overlap Detected]" if seg.get("overlap_detected") else ""
                                         st.write(f"⏱ `{start:.2f}s` → `{end:.2f}s`{overlap_str}")
 
                                         transcript_text = seg.get("transcript", "")
                                         translation_text = seg.get("translation", "")
-                                        
+
                                         if transcript_text:
                                             st.markdown(f"> 💬 **Native:** *\"{transcript_text}\"*")
                                             if translation_text and translation_text != transcript_text:
@@ -489,10 +603,11 @@ with tab_process:
 
                                     with col_conf:
                                         render_confidence_badge(conf)
+                                        if conf == 0.0 and (end - start) < 0.8:
+                                            st.caption("Too short (<0.8s) — match skipped")
 
                                     if col_play is not None:
                                         with col_play:
-                                            # This will now use the custom physical slicer function
                                             render_segment_audio(file_bytes, start, end)
 
                             st.divider()
@@ -525,17 +640,17 @@ MAX_TIMELINE_ENTRIES = 100
 
 class LiveIdentifyProcessor(AudioProcessorBase):
     """
-    Ultra-lightweight recv() processor. 
+    Ultra-lightweight recv() processor.
     recv() ONLY puts raw frame arrays into an internal queue (< 0.1ms execution time).
     All array concatenation, RMS checks, WAV encoding, and API requests happen on
-    a background consumer thread, completely eliminating frame drops and pipeline stalls.
+    a background consumer thread, reducing frame drops and pipeline stalls.
     """
 
     def __init__(self):
         self.frame_queue: "queue.Queue[tuple[np.ndarray, int]]" = queue.Queue()
         self.results_queue: "queue.Queue[dict]" = queue.Queue()
         self.raw_audio_queue: "queue.Queue[np.ndarray]" = queue.Queue()
-        
+
         # Background thread handles buffering, RMS, normalization, and API calls
         threading.Thread(target=self._process_loop, daemon=True).start()
 
@@ -720,12 +835,8 @@ with tab_live:
                             badge = "⚫ Silence"
                         elif spk == "Unknown Speaker":
                             badge = f"🟡 {spk}"
-                        elif "Hero" in spk:
-                            badge = f"🟢 {spk}"
-                        elif "Guest" in spk:
-                            badge = f"🔵 {spk}"
                         else:
-                            badge = f"🟣 {spk}"
+                            badge = f"🟢 {spk}"
 
                         records.append({
                             "Time": entry["time"],
@@ -784,12 +895,12 @@ with tab_live:
 with tab_search:
     st.header("🔍 Global Intelligence Search")
     st.write("Search the master database by **Target Name**, **Intercept Name**, or **Reverse Voice Match**.")
-    
+
     search_mode = st.radio("Search Method", ["Text Search", "Reverse Voice Search"], horizontal=True)
-    
+
     if search_mode == "Text Search":
         search_query = st.text_input("Enter Search Query", placeholder="e.g., Commander Alpha, or Vietnam_Intercept.wav")
-        
+
         if search_query:
             with st.spinner("Querying database..."):
                 try:
@@ -798,9 +909,9 @@ with tab_search:
                         data = search_res.json()
                         spk_matches = data.get("speakers", [])
                         file_matches = data.get("files", [])
-                        
+
                         col_spk, col_file = st.columns(2)
-                        
+
                         with col_spk:
                             st.subheader(f"🧑 Target Matches ({len(spk_matches)})")
                             if not spk_matches:
@@ -809,7 +920,7 @@ with tab_search:
                                 with st.container(border=True):
                                     st.markdown(f"### 🟢 {spk['name']}")
                                     st.caption(f"Profile ID: `{spk['id']}` | Voiceprint Samples: {spk['sample_count']}")
-                                    
+
                                     st.write("**Detected in Intercepts:**")
                                     if not spk['calls']:
                                         st.write("- (No intercepts yet)")
@@ -823,7 +934,7 @@ with tab_search:
                                                 st.caption("⚠️ Audio not available for playback for this intercept.")
                                         except requests.exceptions.RequestException:
                                             st.caption("⚠️ Could not reach backend to fetch audio.")
-                                            
+
                         with col_file:
                             st.subheader(f"📄 File Matches ({len(file_matches)})")
                             if not file_matches:
@@ -832,7 +943,7 @@ with tab_search:
                                 with st.container(border=True):
                                     st.markdown(f"### 📄 {f['filename']}")
                                     st.caption(f"Call ID: `{f['id']}`")
-                                    
+
                                     st.write("**Speakers Present in File:**")
                                     for s in f['speakers']:
                                         icon = "🟡" if "unknown" in s.lower() else "🟢"
@@ -846,7 +957,7 @@ with tab_search:
                                             st.caption("⚠️ Audio not available for playback for this file.")
                                     except requests.exceptions.RequestException:
                                         st.caption("⚠️ Could not reach backend to fetch audio.")
-                                        
+
                     else:
                         st.error("Failed to query the database.")
                 except requests.exceptions.RequestException as e:
@@ -855,13 +966,13 @@ with tab_search:
     else:
         st.info("Upload an unidentified audio clip. The system will extract the voiceprint and hunt the database for all historical intercepts featuring this target.")
         voice_query = st.file_uploader("Upload Voice Snippet", type=["wav", "mp3"], key="voice_search_uploader")
-        
+
         if st.button("🔎 Run Reverse Voice Search", type="primary") and voice_query:
             with st.spinner("Analyzing voiceprint and scanning database..."):
                 try:
                     res = requests.post(
-                        f"{API_URL}/search/voice", 
-                        files={"file": ("query.wav", voice_query.getvalue(), "audio/wav")}, 
+                        f"{API_URL}/search/voice",
+                        files={"file": ("query.wav", voice_query.getvalue(), "audio/wav")},
                         timeout=30
                     )
                     if res.status_code == 200:
@@ -870,12 +981,12 @@ with tab_search:
                             spk = data["speaker"]
                             st.success(f"**Target Identified:** {spk['name']}")
                             st.caption(f"Match Confidence: {data['confidence']*100:.1f}%")
-                            
+
                             st.divider()
                             st.write("### 📂 Historical Intercepts")
                             if not spk['calls']:
                                 st.write("Target has no prior intercept history.")
-                            
+
                             for c in spk['calls']:
                                 with st.container(border=True):
                                     st.write(f"📄 `{c['filename']}`")
@@ -893,7 +1004,8 @@ with tab_search:
                         st.error(f"Search failed: {res.text}")
                 except Exception as e:
                     st.error(f"Network error during voice search: {e}")
-                    
+
+
 # =========================================================
 # TAB 4: Speaker Management (View / Enroll / Delete)
 # =========================================================
@@ -990,12 +1102,11 @@ with tab_manage:
                 if st.button("➕ Add Samples", key="duplicate_add_samples"):
                     with st.spinner("Updating speaker profile..."):
                         try:
-                            # Immediate memory execution fix for duplicate dialog
                             payload_files = dup["files_payload"]
                             add_res = requests.post(
                                 f"{API_URL}/speakers/{dup['speaker_id']}/add-samples",
                                 files=payload_files,
-                                timeout=600,  # up from 60s
+                                timeout=600,
                             )
                             if add_res.status_code == 200:
                                 info = add_res.json()
@@ -1019,11 +1130,17 @@ with tab_manage:
             if not new_speaker_name.strip():
                 st.warning("Please provide a speaker name.")
             elif not all_enrollment_sources:
-                st.warning("Please upload or record at least one WAV sample.")
+                st.warning("Please upload or record at least one WAV or MP3 sample.")
             else:
-                # Store raw bytes up front so duplicate checks can re-use payloads without buffer loss
                 files_payload = [
-                    ("files", (name, f.getvalue(), "audio/wav"))
+                    (
+                        "files",
+                        (
+                            name,
+                            f.getvalue(),
+                            "audio/mpeg" if name.lower().endswith(".mp3") else "audio/wav",
+                        ),
+                    )
                     for f, name in all_enrollment_sources
                 ]
                 with st.spinner("Generating speaker profile..."):
@@ -1032,7 +1149,7 @@ with tab_manage:
                             f"{API_URL}/enroll",
                             data={"name": new_speaker_name.strip()},
                             files=files_payload,
-                            timeout=600,  # up from 60s
+                            timeout=600,
                         )
                         if res.status_code == 200:
                             resp = res.json()
@@ -1109,7 +1226,6 @@ with tab_manage:
                                 add_samples_version = st.session_state.setdefault(add_samples_version_key, 0)
 
                                 with st.expander(f"➕ Add more samples for {spk.get('name')}"):
-                                    # Wrapping inside st.form stops premature script reruns and buffers the file upload safely
                                     with st.form(key=f"add_samples_form_{spk_id}_v{add_samples_version}"):
                                         add_sample_files = st.file_uploader(
                                             "Upload additional WAV or MP3 sample(s)",
@@ -1133,10 +1249,17 @@ with tab_manage:
                                             all_add_sources.append((add_sample_mic.getvalue(), f"live_{uuid.uuid4().hex}.wav"))
 
                                         if not all_add_sources:
-                                            st.warning("Please upload or record at least one WAV sample.")
+                                            st.warning("Please upload or record at least one WAV or MP3 sample.")
                                         else:
                                             add_files_payload = [
-                                                ("files", (name, content, "audio/wav"))
+                                                (
+                                                    "files",
+                                                    (
+                                                        name,
+                                                        content,
+                                                        "audio/mpeg" if name.lower().endswith(".mp3") else "audio/wav",
+                                                    ),
+                                                )
                                                 for content, name in all_add_sources
                                             ]
                                             with st.spinner("Updating speaker profile..."):
@@ -1144,18 +1267,17 @@ with tab_manage:
                                                     add_res = requests.post(
                                                         f"{API_URL}/speakers/{spk_id}/add-samples",
                                                         files=add_files_payload,
-                                                        timeout=600,  # up from 60s
+                                                        timeout=600,
                                                     )
                                                     if add_res.status_code == 200:
                                                         info = add_res.json()
-                                                        
+
                                                         st.session_state[f"add_samples_msg_{spk_id}"] = (
                                                             f"Profile updated: {info.get('samples_added')} "
                                                             f"sample(s) added, {info.get('total_samples')} "
                                                             f"total recordings now contributing."
                                                         )
-                                                        
-                                                        # Increment version to clear the form on next render
+
                                                         st.session_state[add_samples_version_key] = add_samples_version + 1
                                                         st.rerun()
                                                     else:
