@@ -351,9 +351,11 @@ def get_results(call_id: str):
         per_speaker = []
         for label, segs in grouped.items():
             segs_sorted = sorted(segs, key=lambda s: s.start_time)
+            is_unknown = (label == UNKNOWN_LABEL) or ("unknown" in label.lower())
+            is_known = (not is_unknown) and (label.upper() != "NOISE")
             per_speaker.append(SpeakerTimelineOut(
                 speaker_label=label,
-                is_known=(label != UNKNOWN_LABEL),
+                is_known=is_known,
                 segment_count=len(segs_sorted),
                 total_speaking_time=round(sum(s.end_time - s.start_time for s in segs_sorted), 2),
                 segments=segs_sorted,
@@ -365,7 +367,10 @@ def get_results(call_id: str):
         summary = SummaryOut(
             total_speakers_detected=len(per_speaker),
             known_speaker_count=sum(1 for p in per_speaker if p.is_known),
-            has_unknown_speech=any(not p.is_known for p in per_speaker),
+            has_unknown_speech=any(
+                (p.speaker_label == UNKNOWN_LABEL) or ("unknown" in p.speaker_label.lower())
+                for p in per_speaker
+            ),
             per_speaker=per_speaker,
         )
 
