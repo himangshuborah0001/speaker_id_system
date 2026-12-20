@@ -460,7 +460,7 @@ with tab_process:
                             unknown_count = summary.get("unknown_speaker_count", len(fallback_unknown))
                             raw_unknown_count = summary.get("raw_unknown_speaker_count", unknown_count)
                             excluded_count = summary.get("excluded_speaker_count", max(0, raw_total - main_total))
-                            filter_rule = summary.get("filter_rule", "minimum 5s or 3% of total speech")
+                            filter_rule = summary.get("filter_rule") or "minimum 5s or 3% of total speech"
 
                             total_display = f"{main_total} ({raw_total} detected)" if raw_total != main_total else str(main_total)
                             known_display = f"{known_count} ({raw_known_count} detected)" if raw_known_count != known_count else str(known_count)
