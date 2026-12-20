@@ -435,7 +435,7 @@ with tab_process:
                         c2.metric("Processing Time", f"{result.get('processing_time', 0):.3f} sec")
                         c3.metric("Segments Found", len(segments))
 
-                        summary = result.get("summary")
+                        summary = result.get("summary") or {}
                         if summary or segments:
                             # ---------------------------------------------------------
                             # Dynamic Speaker Summary & Dual-Action Labeling
@@ -443,38 +443,54 @@ with tab_process:
                             st.divider()
                             st.subheader("🧑‍🤝‍🧑 Speaker Summary & Target Intelligence")
 
-                            # Calculate unique output labels dynamically from saved segments
                             unique_speakers = sorted(set(seg.get("speaker_label", "Unknown") for seg in segments))
-                            known_speakers = [s for s in unique_speakers if "unknown" not in s.lower()]
-                            unknown_speakers = [s for s in unique_speakers if "unknown" in s.lower()]
+                            per_speaker_map = {
+                                p.get("speaker_label"): p
+                                for p in summary.get("per_speaker", [])
+                            }
+
+                            # Use the exact same counts computed by the backend API / JSON report
+                            fallback_known = [s for s in unique_speakers if "unknown" not in s.lower() and s.upper() != "NOISE"]
+                            fallback_unknown = [s for s in unique_speakers if "unknown" in s.lower()]
+
+                            main_total = summary.get("total_speakers_detected", len(unique_speakers))
+                            raw_total = summary.get("raw_speakers_detected", main_total)
+                            known_count = summary.get("known_speaker_count", len(fallback_known))
+                            raw_known_count = summary.get("raw_known_speaker_count", known_count)
+                            unknown_count = summary.get("unknown_speaker_count", len(fallback_unknown))
+                            raw_unknown_count = summary.get("raw_unknown_speaker_count", unknown_count)
+                            excluded_count = summary.get("excluded_speaker_count", max(0, raw_total - main_total))
+                            filter_rule = summary.get("filter_rule", "minimum 5s or 3% of total speech")
+
+                            total_display = f"{main_total} ({raw_total} detected)" if raw_total != main_total else str(main_total)
+                            known_display = f"{known_count} ({raw_known_count} detected)" if raw_known_count != known_count else str(known_count)
+                            unknown_display = f"{unknown_count} ({raw_unknown_count} detected)" if raw_unknown_count != unknown_count else str(unknown_count)
+
+                            if excluded_count > 0:
+                                count_help = (
+                                    f"Counts speakers meeting the rule ({filter_rule}). "
+                                    f"{excluded_count} label(s) below this threshold were excluded "
+                                    "from the main count, but all raw segments are kept below."
+                                )
+                            else:
+                                count_help = (
+                                    f"Counts speakers meeting the rule ({filter_rule}). "
+                                    "All detected labels met the threshold."
+                                )
 
                             sc1, sc2, sc3 = st.columns(3)
-                            sc1.metric(
-                                "Total Speakers Detected",
-                                len(unique_speakers),
-                                help=(
-                                    "Counts distinct output labels in this result. If a short or "
-                                    "borderline turn from an enrolled speaker scores below the "
-                                    "match threshold, it keeps its Unknown_X cluster label, which "
-                                    "can make this count higher than the actual number of voices."
-                                )
-                            )
-                            sc2.metric("Known Matches", len(known_speakers))
-                            sc3.metric("Unknown Speakers", len(unknown_speakers))
+                            sc1.metric("Total Speakers Detected", total_display, help=count_help)
+                            sc2.metric("Known Matches", known_display)
+                            sc3.metric("Unknown Speakers", unknown_display)
 
-                            short_unmatched = [
-                                s for s in segments
-                                if "unknown" in s.get("speaker_label", "").lower()
-                                and (s.get("end_time", 0) - s.get("start_time", 0)) < 2.5
-                            ]
-                            if short_unmatched:
+                            if excluded_count > 0:
                                 st.caption(
-                                    f"ℹ️ {len(short_unmatched)} short unmatched segment(s) under 2.5 s "
-                                    "kept their cluster label (this can include short turns from "
-                                    "unenrolled speakers as well as borderline turns from known speakers). "
-                                    "An extra label can come from a short turn that did not match an "
-                                    "enrolled speaker; the diarizer still separated the voices."
+                                    f"ℹ️ {excluded_count} speaker label(s) did not meet the filter rule "
+                                    f"({filter_rule}) and were excluded from the main count. "
+                                    "All raw segments are still listed below."
                                 )
+                            else:
+                                st.caption(f"Filter rule: {filter_rule} (all detected labels met the rule).")
 
                             for spk in unique_speakers:
                                 spk_segments = [seg for seg in segments if seg.get("speaker_label") == spk]
@@ -485,8 +501,9 @@ with tab_process:
                                 icon = "🟡" if is_unk else "🟢"
                                 label_display = display_label if not is_unk else f"Unknown Target ({spk})"
 
-                                with st.expander(f"{icon} {label_display} — {len(spk_segments)} segment(s), {total_time:.1f}s total"):
-
+                                spk_meta = per_speaker_map.get(spk, {})
+                                excluded_tag = " [excluded: short]" if spk_meta and not spk_meta.get("included_in_count", True) else ""
+                                with st.expander(f"{icon} {label_display}{excluded_tag} — {len(spk_segments)} segment(s), {total_time:.1f}s total"):
                                     # DUAL-ACTION OPERATOR LABELING UI
                                     if is_unk:
                                         st.markdown("**Target Identity Management**")
