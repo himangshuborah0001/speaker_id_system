@@ -479,9 +479,18 @@ with tab_process:
                                 )
 
                             sc1, sc2, sc3 = st.columns(3)
-                            sc1.metric("Total Speakers Detected", total_display, help=count_help)
-                            sc2.metric("Known Matches", known_display)
-                            sc3.metric("Unknown Speakers", unknown_display)
+                            with sc1:
+                                st.metric("Total Speakers Detected", main_total, help=count_help)
+                                if raw_total != main_total:
+                                    st.caption(f"({raw_total} detected)")
+                            with sc2:
+                                st.metric("Known Matches", known_count)
+                                if raw_known_count != known_count:
+                                    st.caption(f"({raw_known_count} detected)")
+                            with sc3:
+                                st.metric("Unknown Speakers", unknown_count)
+                                if raw_unknown_count != unknown_count:
+                                    st.caption(f"({raw_unknown_count} detected)")
 
                             if excluded_count > 0:
                                 st.caption(

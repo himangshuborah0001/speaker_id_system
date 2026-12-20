@@ -355,8 +355,6 @@ def get_results(call_id: str):
         for res in output:
             grouped[res.speaker_label].append(res)
 
-        min_speaker_seconds = 5.0
-        min_speaker_share = 0.03
 
         total_speech_time = sum(
             max(0.0, s.end_time - s.start_time)
