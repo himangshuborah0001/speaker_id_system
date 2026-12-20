@@ -45,6 +45,10 @@ class ResultOut(BaseModel):
     translation: str = ""
 
 
+MIN_SPEAKER_SECONDS = 5.0
+MIN_SPEAKER_SHARE = 0.03
+
+
 class SpeakerTimelineOut(BaseModel):
     speaker_label: str
     is_known: bool
@@ -56,17 +60,17 @@ class SpeakerTimelineOut(BaseModel):
 
 class SummaryOut(BaseModel):
     total_speakers_detected: int
-    raw_speakers_detected: int
     known_speaker_count: int
-    raw_known_speaker_count: int
-    unknown_speaker_count: int
-    raw_unknown_speaker_count: int
-    excluded_speaker_count: int
-    min_speaker_seconds: float
-    min_speaker_share: float
-    filter_rule: str
     has_unknown_speech: bool
     per_speaker: list[SpeakerTimelineOut]
+    raw_speakers_detected: int = 0
+    raw_known_speaker_count: int = 0
+    unknown_speaker_count: int = 0
+    raw_unknown_speaker_count: int = 0
+    excluded_speaker_count: int = 0
+    min_speaker_seconds: float = MIN_SPEAKER_SECONDS
+    min_speaker_share: float = MIN_SPEAKER_SHARE
+    filter_rule: str = ""
 
 
 class CallResultsOut(BaseModel):
@@ -354,7 +358,11 @@ def get_results(call_id: str):
         min_speaker_seconds = 5.0
         min_speaker_share = 0.03
 
-        total_speech_time = sum(max(0.0, s.end_time - s.start_time) for s in output)
+        total_speech_time = sum(
+            max(0.0, s.end_time - s.start_time)
+            for s in output
+            if s.speaker_label.upper() != "NOISE"
+        )
 
         per_speaker = []
         for label, segs in grouped.items():
@@ -366,7 +374,7 @@ def get_results(call_id: str):
             is_unknown = (label == UNKNOWN_LABEL) or ("unknown" in label.lower())
             is_known = (not is_unknown) and (not is_noise)
             included_in_count = (not is_noise) and (
-                (talk_time >= min_speaker_seconds) or (share >= min_speaker_share)
+                (talk_time >= MIN_SPEAKER_SECONDS) or (share >= MIN_SPEAKER_SHARE)
             )
 
             per_speaker.append(SpeakerTimelineOut(
@@ -393,9 +401,9 @@ def get_results(call_id: str):
             unknown_speaker_count=sum(1 for p in included if not p.is_known),
             raw_unknown_speaker_count=sum(1 for p in non_noise if not p.is_known),
             excluded_speaker_count=excluded_count,
-            min_speaker_seconds=min_speaker_seconds,
-            min_speaker_share=min_speaker_share,
-            filter_rule=f"minimum {min_speaker_seconds:.0f}s or {min_speaker_share * 100:.0f}% of total speech",
+            min_speaker_seconds=MIN_SPEAKER_SECONDS,
+            min_speaker_share=MIN_SPEAKER_SHARE,
+            filter_rule=f"minimum {MIN_SPEAKER_SECONDS:.0f}s or {MIN_SPEAKER_SHARE * 100:.0f}% of total speech",
             has_unknown_speech=any(not p.is_known for p in non_noise),
             per_speaker=per_speaker,
         )
