@@ -2,6 +2,7 @@ import io
 import json
 import os
 import queue
+import re
 import threading
 import uuid
 import wave
@@ -171,9 +172,73 @@ def render_confidence_badge(conf_pct: float):
 
 
 # ---------------------------------------------------------
-# Helper: Waveform plot (WAV fast path + PyAV fallback for MP3/Float-WAV)
+# Helpers: Friendly time formatting & consistent speaker colors
 # ---------------------------------------------------------
-def plot_waveform(file_bytes: bytes):
+def format_short_time(seconds: float) -> str:
+    """Format seconds nicely for normal readers (e.g., '1m 35s' or '33.5s')."""
+    seconds = max(0.0, float(seconds))
+    if seconds >= 60:
+        mins, secs = divmod(int(round(seconds)), 60)
+        return f"{mins}m {secs}s"
+    return f"{seconds:.1f}s"
+
+
+def format_mmss(seconds: float) -> str:
+    """Format seconds as clock time (e.g., '1:23')."""
+    total_s = int(round(max(0.0, float(seconds))))
+    hours, rem = divmod(total_s, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins}:{secs:02d}"
+
+
+def build_speaker_color_map(
+    segments: list,
+    speaker_name_map: dict | None = None,
+    per_speaker_map: dict | None = None,
+) -> dict:
+    """Assign consistent colors: green/blue = known, amber/orange = unknown, grey = excluded/noise."""
+    name_map = speaker_name_map or {}
+    meta_map = per_speaker_map or {}
+
+    known_palette = ["#10B981", "#3B82F6", "#8B5CF6", "#06B6D4", "#14B8A6"]
+    unknown_palette = ["#F59E0B", "#EF4444", "#F97316", "#EC4899"]
+    muted_color = "#94A3B8"
+
+    color_map = {}
+    known_idx = 0
+    unknown_idx = 0
+
+    raw_labels = sorted(set(str(seg.get("speaker_label", "Unknown")) for seg in segments))
+    for raw in raw_labels:
+        display = format_speaker_display(raw, name_map)
+        meta = meta_map.get(raw, {})
+        is_noise = raw.upper() == "NOISE"
+        is_excluded = bool(meta and not meta.get("included_in_count", True))
+        is_unknown = "unknown" in raw.lower()
+
+        if is_noise or is_excluded:
+            color_map[display] = muted_color
+        elif is_unknown:
+            color_map[display] = unknown_palette[unknown_idx % len(unknown_palette)]
+            unknown_idx += 1
+        else:
+            color_map[display] = known_palette[known_idx % len(known_palette)]
+            known_idx += 1
+
+    return color_map
+
+
+# ---------------------------------------------------------
+# Helper: Waveform plot (WAV fast path + PyAV fallback, shaded by speaker)
+# ---------------------------------------------------------
+def plot_waveform(
+    file_bytes: bytes,
+    segments: list | None = None,
+    speaker_name_map: dict | None = None,
+    color_map: dict | None = None,
+):
     audio_data = None
     time_axis = None
 
@@ -224,35 +289,79 @@ def plot_waveform(file_bytes: bytes):
         y=audio_data[::step],
         mode='lines',
         name='Audio Waveform',
-        line=dict(color='#888888', width=1),
+        line=dict(color='#64748B', width=1),
         hoverinfo='skip'
     ))
+
+    # Shade background bands by speaker color so the soundwave matches the timeline
+    if segments and len(segments) <= 150:
+        name_map = speaker_name_map or {}
+        colors = color_map or {}
+        for seg in segments:
+            disp = format_speaker_display(str(seg.get("speaker_label", "Unknown")), name_map)
+            fig.add_vrect(
+                x0=seg.get("start_time", 0.0),
+                x1=seg.get("end_time", 0.0),
+                fillcolor=colors.get(disp, "#94A3B8"),
+                opacity=0.22,
+                line_width=0,
+                layer="below",
+            )
+
     fig.update_layout(
-        title="🔊 Audio Signal Waveform",
+        title="🔊 Audio Waveform (shaded by speaker)",
         xaxis_title="Time (seconds)",
-        yaxis_title="Amplitude",
-        height=250,
-        margin=dict(l=20, r=20, t=40, b=20),
-        showlegend=False
+        yaxis=dict(visible=False),
+        height=210,
+        margin=dict(l=20, r=20, t=40, b=30),
+        showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
     )
     return fig
 
 
 # ---------------------------------------------------------
-# Helper: Plotly diarization timeline (Gantt-style)
+# Helper: Plotly diarization timeline (with transcript on hover)
 # ---------------------------------------------------------
-def plot_timeline(segments: list, speaker_name_map: dict | None = None):
+def plot_timeline(
+    segments: list,
+    speaker_name_map: dict | None = None,
+    color_map: dict | None = None,
+):
     if not segments:
         return None
+    import textwrap
+
     name_map = speaker_name_map or {}
-    df_segments = pd.DataFrame(segments)
-    df_segments["Display_Label"] = df_segments["speaker_label"].apply(
-        lambda lbl: format_speaker_display(str(lbl), name_map)
-    )
-    df_segments["Start_Sec"] = df_segments["start_time"]
-    df_segments["End_Sec"] = df_segments["end_time"]
-    df_segments["Duration_Sec"] = df_segments["end_time"] - df_segments["start_time"]
-    df_segments["Confidence (%)"] = (df_segments["confidence"] * 100).round(1)
+    colors = color_map or build_speaker_color_map(segments, name_map)
+
+    rows = []
+    for seg in segments:
+        raw_lbl = str(seg.get("speaker_label", "Unknown"))
+        start = float(seg.get("start_time", 0.0))
+        end = float(seg.get("end_time", 0.0))
+        dur = max(0.0, end - start)
+        conf_pct = float(seg.get("confidence", 0.0)) * 100
+        raw_text = (seg.get("transcript") or "").strip()
+        if raw_text:
+            short_txt = raw_text if len(raw_text) <= 110 else raw_text[:107] + "..."
+            preview = "<br>".join(textwrap.wrap(f'"{short_txt}"', width=44))
+        else:
+            preview = "(no transcript)"
+
+        rows.append({
+            "Display_Label": format_speaker_display(raw_lbl, name_map),
+            "Start_Sec": start,
+            "Duration_Sec": dur,
+            "Time_Range": f"{format_mmss(start)} → {format_mmss(end)}",
+            "Duration_Label": format_short_time(dur),
+            "Conf_Label": f"{conf_pct:.0f}%",
+            "Transcript_Preview": preview,
+        })
+
+    df_segments = pd.DataFrame(rows)
+    num_speakers = df_segments["Display_Label"].nunique()
 
     fig = px.bar(
         df_segments,
@@ -260,24 +369,31 @@ def plot_timeline(segments: list, speaker_name_map: dict | None = None):
         y="Display_Label",
         base="Start_Sec",
         color="Display_Label",
+        color_discrete_map=colors,
         orientation="h",
-        hover_data={
-            "Start_Sec": ":.2f",
-            "End_Sec": ":.2f",
-            "Confidence (%)": ":.1f",
-            "speaker_label": True,
-        },
-        labels={
-            "Display_Label": "Speaker Identity",
-            "speaker_label": "Raw Label",
-            "Duration_Sec": "Segment Duration (s)",
-            "Start_Sec": "Start Time (s)"
-        },
-        title="Interactive Speaker Segments Timeline"
+        custom_data=["Time_Range", "Duration_Label", "Conf_Label", "Transcript_Preview"],
+        title="Who Spoke & When (hover any block to read the words)",
     )
-    fig.update_xaxes(title="Time (seconds)")
-    fig.update_yaxes(title="Speaker Identity")
-    fig.update_layout(height=280, margin=dict(l=20, r=20, t=40, b=20))
+    fig.update_traces(
+        marker_line_width=0.6,
+        marker_line_color="rgba(255,255,255,0.4)",
+        hovertemplate=(
+            "<b>%{y}</b><br>"
+            "Time: %{customdata[0]} (%{customdata[1]})<br>"
+            "Match: %{customdata[2]}<br>"
+            "<i>%{customdata[3]}</i>"
+            "<extra></extra>"
+        ),
+    )
+    fig.update_xaxes(title="Time (seconds)", showgrid=True, gridcolor="rgba(148,163,184,0.2)")
+    fig.update_yaxes(title="", categoryorder="total ascending")
+    fig.update_layout(
+        height=max(230, 68 * num_speakers + 90),
+        margin=dict(l=20, r=20, t=45, b=30),
+        showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
     return fig
 
 
@@ -288,6 +404,227 @@ def render_segment_audio(file_bytes: bytes, start: float, end: float):
         st.audio(sliced_audio, format="audio/wav")
     else:
         st.warning("Audio slice unavailable.")
+
+
+# ---------------------------------------------------------
+# Helpers: review flags, transcript export, keyword watchlist, speaking time
+# ---------------------------------------------------------
+SHORT_SEGMENT_SEC = 0.8
+BORDERLINE_LOW = 0.50
+BORDERLINE_HIGH = 0.70
+
+
+def segment_review_reasons(seg: dict) -> list:
+    """Reasons a segment is worth a human double-check (empty list = none).
+
+    Low confidence on an unenrolled (Unknown) speaker is expected, so
+    confidence alone is NOT flagged -- only very short segments, borderline
+    matches (50-70%), overlap, or a missing transcript.
+    """
+    reasons = []
+    start = seg.get("start_time", 0.0)
+    end = seg.get("end_time", 0.0)
+    conf = seg.get("confidence", 0.0)
+    if (end - start) < SHORT_SEGMENT_SEC:
+        reasons.append("too short (<0.8s), match skipped")
+    elif BORDERLINE_LOW <= conf < BORDERLINE_HIGH:
+        reasons.append(f"borderline match ({conf * 100:.0f}%)")
+    if seg.get("overlap_detected"):
+        reasons.append("overlap detected")
+    if not (seg.get("transcript") or "").strip():
+        reasons.append("no transcript")
+    return reasons
+
+
+def format_clock(seconds: float, srt: bool = False) -> str:
+    total_ms = int(round(max(0.0, float(seconds)) * 1000))
+    hours, rem = divmod(total_ms, 3600 * 1000)
+    minutes, rem = divmod(rem, 60 * 1000)
+    secs, ms = divmod(rem, 1000)
+    sep = "," if srt else "."
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{ms:03d}"
+
+
+def build_transcript_txt(result: dict, segments: list, name_map: dict) -> str:
+    lines = [
+        f"File: {result.get('filename', '')}",
+        f"Call ID: {result.get('call_id', '')}",
+        f"Audio duration: {result.get('duration', 0):.2f} s",
+        "",
+    ]
+    for seg in segments:
+        label = format_speaker_display(str(seg.get("speaker_label", "Unknown")), name_map)
+        text = (seg.get("transcript") or "").strip() or "(no transcript)"
+        lines.append(
+            f"[{format_clock(seg.get('start_time', 0.0))} -> {format_clock(seg.get('end_time', 0.0))}] "
+            f"{label} ({seg.get('confidence', 0.0) * 100:.0f}%): {text}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def build_transcript_srt(segments: list, name_map: dict) -> str:
+    blocks = []
+    for i, seg in enumerate(segments, start=1):
+        label = format_speaker_display(str(seg.get("speaker_label", "Unknown")), name_map)
+        text = (seg.get("transcript") or "").strip() or "(no transcript)"
+        blocks.append(
+            f"{i}\n"
+            f"{format_clock(seg.get('start_time', 0.0), srt=True)} --> "
+            f"{format_clock(seg.get('end_time', 0.0), srt=True)}\n"
+            f"{label}: {text}\n"
+        )
+    return "\n".join(blocks)
+
+
+def find_keyword_hits(segments: list, keywords: list) -> list:
+    """Return [(segment_index, segment, [matched keywords])] (whole-word, case-insensitive)."""
+    hits = []
+    for idx, seg in enumerate(segments):
+        transcript = seg.get("transcript") or ""
+        found = [
+            kw for kw in keywords
+            if re.search(r"(?<!\w)" + re.escape(kw) + r"(?!\w)", transcript, flags=re.IGNORECASE)
+        ]
+        if found:
+            hits.append((idx, seg, found))
+    return hits
+
+
+def plot_speaking_pie(
+    segments: list,
+    speaker_name_map: dict | None = None,
+    color_map: dict | None = None,
+):
+    if not segments:
+        return None
+    name_map = speaker_name_map or {}
+    colors_map = color_map or build_speaker_color_map(segments, name_map)
+
+    totals: dict = {}
+    turns: dict = {}
+    for seg in segments:
+        label = format_speaker_display(str(seg.get("speaker_label", "Unknown")), name_map)
+        dur = max(0.0, float(seg.get("end_time", 0.0)) - float(seg.get("start_time", 0.0)))
+        totals[label] = totals.get(label, 0.0) + dur
+        turns[label] = turns.get(label, 0) + 1
+
+    total_sec = sum(totals.values())
+    if total_sec <= 0:
+        return None
+
+    ordered = sorted(totals.items(), key=lambda item: item[1], reverse=True)
+    labels = [k for k, _ in ordered]
+    values = [round(v, 1) for _, v in ordered]
+    slice_colors = [colors_map.get(k, "#94A3B8") for k in labels]
+    customdata = [
+        [format_short_time(v), f"{turns[k]} segment" if turns[k] == 1 else f"{turns[k]} segments"]
+        for k, v in ordered
+    ]
+
+    fig = go.Figure(data=[go.Pie(
+        labels=labels,
+        values=values,
+        hole=0.55,
+        sort=False,
+        marker=dict(colors=slice_colors, line=dict(color="rgba(255,255,255,0.25)", width=2)),
+        textinfo="percent",
+        textposition="auto",
+        insidetextorientation="horizontal",
+        customdata=customdata,
+        hovertemplate=(
+            "<b>%{label}</b><br>"
+            "Talk time: %{customdata[0]} (%{percent})<br>"
+            "Segments: %{customdata[1]}"
+            "<extra></extra>"
+        ),
+    )])
+    fig.update_layout(
+        title="🥧 Share of Conversation",
+        height=310,
+        margin=dict(l=15, r=15, t=45, b=45),
+        legend=dict(orientation="h", yanchor="top", y=-0.05, xanchor="center", x=0.5),
+        annotations=[dict(
+            text=f"<b>{format_short_time(total_sec)}</b><br>total speech",
+            x=0.5,
+            y=0.5,
+            font_size=14,
+            showarrow=False,
+        )],
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
+def plot_speaking_time(
+    segments: list,
+    speaker_name_map: dict | None = None,
+    color_map: dict | None = None,
+):
+    if not segments:
+        return None
+    name_map = speaker_name_map or {}
+    colors_map = color_map or build_speaker_color_map(segments, name_map)
+
+    totals: dict = {}
+    turns: dict = {}
+    for seg in segments:
+        label = format_speaker_display(str(seg.get("speaker_label", "Unknown")), name_map)
+        dur = max(0.0, float(seg.get("end_time", 0.0)) - float(seg.get("start_time", 0.0)))
+        totals[label] = totals.get(label, 0.0) + dur
+        turns[label] = turns.get(label, 0) + 1
+
+    total_sec = sum(totals.values())
+    if total_sec <= 0:
+        return None
+
+    rows = []
+    for label, sec in sorted(totals.items(), key=lambda item: item[1], reverse=True):
+        pct = (sec / total_sec) * 100
+        turn_txt = f"{turns[label]} segment" if turns[label] == 1 else f"{turns[label]} segments"
+        rows.append({
+            "Speaker Identity": label,
+            "Speaking Time (s)": round(sec, 1),
+            "Bar_Text": f"{format_short_time(sec)} ({pct:.0f}% · {turn_txt})",
+            "Time_Label": format_short_time(sec),
+            "Turns_Label": turn_txt,
+            "Pct_Label": f"{pct:.1f}%",
+        })
+
+    df_time = pd.DataFrame(rows)
+    max_sec = float(df_time["Speaking Time (s)"].max())
+
+    fig = px.bar(
+        df_time,
+        x="Speaking Time (s)",
+        y="Speaker Identity",
+        color="Speaker Identity",
+        color_discrete_map=colors_map,
+        orientation="h",
+        text="Bar_Text",
+        custom_data=["Time_Label", "Turns_Label", "Pct_Label"],
+        title="🗣️ Talk Time & Segments",
+    )
+    fig.update_traces(
+        textposition="outside",
+        cliponaxis=False,
+        hovertemplate=(
+            "<b>%{y}</b><br>"
+            "Talk time: %{customdata[0]} (%{customdata[2]})<br>"
+            "Segments: %{customdata[1]}"
+            "<extra></extra>"
+        ),
+    )
+    fig.update_yaxes(title="", categoryorder="total ascending")
+    fig.update_xaxes(visible=False, range=[0, max_sec * 1.48])
+    fig.update_layout(
+        height=310,
+        margin=dict(l=15, r=20, t=45, b=20),
+        showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
 
 
 # ---------------------------------------------------------
@@ -430,10 +767,24 @@ with tab_process:
 
                         st.divider()
                         st.subheader("📊 Execution Metrics")
-                        c1, c2, c3 = st.columns(3)
+                        c1, c2, c3, c4 = st.columns(4)
                         c1.metric("Audio Duration", f"{result.get('duration', 0):.2f} sec")
                         c2.metric("Processing Time", f"{result.get('processing_time', 0):.3f} sec")
                         c3.metric("Segments Found", len(segments))
+                        _audio_len = result.get("duration", 0) or 0
+                        _proc_time = result.get("processing_time", 0) or 0
+                        if _audio_len > 0 and _proc_time > 0:
+                            c4.metric(
+                                "Speed (CPU)",
+                                f"{_proc_time / _audio_len:.2f}x audio length",
+                                help=(
+                                    "Processing time divided by audio length. 1.00x means processing "
+                                    "took as long as the audio itself; below 1.00x is faster than "
+                                    "real time. This deployment runs on CPU (no GPU)."
+                                ),
+                            )
+                        else:
+                            c4.metric("Speed (CPU)", "n/a")
 
                         summary = result.get("summary") or {}
                         if summary or segments:
@@ -570,17 +921,30 @@ with tab_process:
 
                         if segments:
                             st.divider()
-                            st.subheader("⏱ Speaker Diarization Timeline")
-                            fig_timeline = plot_timeline(segments, speaker_name_map)
+                            st.subheader("⏱ Conversation Visuals")
+                            speaker_colors = build_speaker_color_map(segments, speaker_name_map, per_speaker_map)
+
+                            fig_timeline = plot_timeline(segments, speaker_name_map, speaker_colors)
                             if fig_timeline:
                                 st.plotly_chart(fig_timeline, width='stretch')
                             st.caption(
-                                "Note: Simultaneous (overlapping) speech is not separated into "
-                                "separate voices or transcripts in this version."
+                                "Colors: green/blue = known speaker, warm colors (amber/orange/red) = "
+                                "unknown speaker, grey = excluded short label. Simultaneous "
+                                "(overlapping) speech is not separated in this version."
                             )
 
+                            ch_left, ch_right = st.columns(2)
+                            with ch_left:
+                                fig_pie = plot_speaking_pie(segments, speaker_name_map, speaker_colors)
+                                if fig_pie:
+                                    st.plotly_chart(fig_pie, width='stretch')
+                            with ch_right:
+                                fig_speaking = plot_speaking_time(segments, speaker_name_map, speaker_colors)
+                                if fig_speaking:
+                                    st.plotly_chart(fig_speaking, width='stretch')
+
                             if have_audio:
-                                fig_waveform = plot_waveform(file_bytes)
+                                fig_waveform = plot_waveform(file_bytes, segments, speaker_name_map, speaker_colors)
                                 if fig_waveform:
                                     st.plotly_chart(fig_waveform, width='stretch')
                             else:
@@ -591,7 +955,52 @@ with tab_process:
                                 )
 
                             st.divider()
+                            st.subheader("🔔 Keyword Watchlist")
+                            watch_raw = st.text_input(
+                                "Keywords to flag in the transcripts (comma-separated)",
+                                key="keyword_watchlist",
+                                placeholder="e.g., podcast, difficulty",
+                            )
+                            watch_keywords = [k.strip() for k in watch_raw.split(",") if k.strip()]
+                            keyword_hit_map = {}
+                            if watch_keywords:
+                                keyword_hits = find_keyword_hits(segments, watch_keywords)
+                                keyword_hit_map = {i: found for i, _seg, found in keyword_hits}
+                                if keyword_hits:
+                                    st.success(f"{len(keyword_hits)} segment(s) matched the watchlist.")
+                                    st.dataframe(
+                                        pd.DataFrame([
+                                            {
+                                                "Segment": i + 1,
+                                                "Time": f"{s.get('start_time', 0.0):.2f}s to {s.get('end_time', 0.0):.2f}s",
+                                                "Speaker": format_speaker_display(str(s.get("speaker_label", "Unknown")), speaker_name_map),
+                                                "Keywords": ", ".join(found),
+                                                "Transcript": s.get("transcript", ""),
+                                            }
+                                            for i, s, found in keyword_hits
+                                        ]),
+                                        width='stretch',
+                                        hide_index=True,
+                                    )
+                                else:
+                                    st.info("No transcript segments matched those keywords.")
+                            st.caption(
+                                "Matching uses the automatic transcript, so words that were misheard "
+                                "or not transcribed will be missed."
+                            )
+
+                            review_map = {i: segment_review_reasons(s) for i, s in enumerate(segments)}
+                            flagged_count = sum(1 for r in review_map.values() if r)
+
+                            st.divider()
                             st.subheader("🎧 Segment Breakdown & Audio Playback")
+                            if flagged_count:
+                                st.caption(
+                                    f"⚠️ {flagged_count} of {len(segments)} segment(s) are marked "
+                                    "'Needs review' (very short, borderline match, overlap, or no "
+                                    "transcript). Low confidence on an unenrolled (Unknown) speaker "
+                                    "is expected and is not flagged by itself."
+                                )
                             for idx, seg in enumerate(segments):
                                 spk = seg.get("speaker_label", "Unknown")
                                 display_label = format_speaker_display(spk, speaker_name_map)
@@ -627,22 +1036,43 @@ with tab_process:
                                         else:
                                             st.caption("_(No transcript generated)_")
 
+                                        if idx in keyword_hit_map:
+                                            st.caption("🔔 Watchlist: " + ", ".join(keyword_hit_map[idx]))
+
                                     with col_conf:
                                         render_confidence_badge(conf)
-                                        if conf == 0.0 and (end - start) < 0.8:
-                                            st.caption("Too short (<0.8s) — match skipped")
+                                        seg_reasons = review_map.get(idx, [])
+                                        if seg_reasons:
+                                            st.caption("⚠️ Needs review: " + "; ".join(seg_reasons))
 
                                     if col_play is not None:
                                         with col_play:
                                             render_segment_audio(file_bytes, start, end)
 
                             st.divider()
-                            st.download_button(
-                                label="⬇️ Download Full JSON Report",
-                                data=json.dumps(result, indent=4),
-                                file_name=f"diarization_report_{target_call_id}.json",
-                                mime="application/json"
-                            )
+                            sorted_segments = sorted(segments, key=lambda s: s.get("start_time", 0.0))
+                            dl_json, dl_txt, dl_srt = st.columns(3)
+                            with dl_json:
+                                st.download_button(
+                                    label="⬇️ Download Full JSON Report",
+                                    data=json.dumps(result, indent=4),
+                                    file_name=f"diarization_report_{target_call_id}.json",
+                                    mime="application/json"
+                                )
+                            with dl_txt:
+                                st.download_button(
+                                    label="⬇️ Download Transcript (.txt)",
+                                    data=build_transcript_txt(result, sorted_segments, speaker_name_map),
+                                    file_name=f"transcript_{target_call_id}.txt",
+                                    mime="text/plain"
+                                )
+                            with dl_srt:
+                                st.download_button(
+                                    label="⬇️ Download Subtitles (.srt)",
+                                    data=build_transcript_srt(sorted_segments, speaker_name_map),
+                                    file_name=f"transcript_{target_call_id}.srt",
+                                    mime="application/x-subrip"
+                                )
                         else:
                             st.warning("No speech segments detected.")
                     except json.JSONDecodeError:
